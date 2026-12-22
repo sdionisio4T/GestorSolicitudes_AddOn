@@ -283,34 +283,22 @@ function buildEstadoEnvioCard(envioId, opts) {
   // ── Sección: estado actual ──
   var seccionEstado = CardService.newCardSection().setHeader('Estado actual');
 
+  var siguiente = null;
   if (sobre) {
     // Rama A: aún corriendo (o esperando el próximo trigger).
     var relan = sobre.relanzamientos || 0;
     var copiados = sobre.copiadosPrevios || 0;
     var pendientes = (sobre.urlsPendientes || []).length;
+    siguiente = estadoRondaSiguiente_();
 
     var lineas = [];
-    lineas.push('<b>En curso.</b> Reintentando en segundo plano.');
-    lineas.push('');
-    lineas.push('Archivos copiados hasta ahora: <b>' + copiados + '</b>');
-    lineas.push('Enlaces todavía por copiar: <b>' + pendientes + '</b>');
-    if (relan > 0) {
-      lineas.push('Ronda de reintento en curso: <b>' + relan + ' de ' + REINTENTOS_CONFIG.MAX_RELANZAMIENTOS + '</b> (máximo permitido).');
-    } else {
-      lineas.push('Esperando el primer reintento (arranca en 1 a 15 segundos).');
-    }
-    lineas.push('');
-    lineas.push('<i>El proceso corre en el servidor de Google. Puedes cerrar Gmail; cuando vuelvas, presiona <b>Actualizar</b> para ver el progreso.</i>');
+    lineas.push((siguiente.continuar
+      ? '<b>⏸️ En pausa:</b> presiona Actualizar y sigue.'
+      : '<b>Copiando</b>') +
+      (relan > 0 ? ' · ronda ' + relan + ' de ' + REINTENTOS_CONFIG.MAX_RELANZAMIENTOS : ''));
+    lineas.push(textoAvanceCopia_(copiados, pendientes));
+    lineas.push('<i>' + siguiente.texto + '</i>');
     seccionEstado.addWidget(CardService.newTextParagraph().setText(lineas.join('<br>')));
-
-    if (estadoSheet && estadoSheet.textoL) {
-      seccionEstado.addWidget(
-        CardService.newKeyValue()
-          .setTopLabel('Última actualización en el Sheet')
-          .setContent(estadoSheet.textoL)
-          .setMultiline(true)
-      );
-    }
 
   } else if (terminado) {
     // Rama B: envío terminado con URLs esperando acceso (o falla de la
@@ -496,8 +484,8 @@ function buildEstadoEnvioCard(envioId, opts) {
 // ── Callbacks ─────────────────────────────────────────────────────────
 
 /**
- * Recarga la Card de estado. Como es lectura pura, updateCard con la
- * Card reconstruida es suficiente — no hay que tocar nada más.
+ * Recarga la Card de estado. Si la copia estaba detenida, antes programa
+ * la ronda siguiente (reanudarReintentoSiHaceFalta_).
  */
 function onActualizarEstadoEnvio(e) {
   var envioId = e.parameters && e.parameters.envioId;
@@ -511,13 +499,14 @@ function onActualizarEstadoEnvio(e) {
       .build();
   }
 
+  var reanudo = reanudarReintentoSiHaceFalta_();
   return CardService.newActionResponseBuilder()
     .setNavigation(
       CardService.newNavigation()
         .updateCard(buildEstadoEnvioCard(envioId, { messageId: messageId }))
     )
     .setNotification(
-      CardService.newNotification().setText('Estado actualizado.')
+      CardService.newNotification().setText(reanudo || 'Estado actualizado.')
     )
     .build();
 }
@@ -604,11 +593,7 @@ function buildListaEnviosEnCursoCard(opts) {
       CardService.newCardSection()
         .addWidget(
           CardService.newTextParagraph()
-            .setText('No hay envíos pendientes. Todo tranquilo.')
-        )
-        .addWidget(
-          CardService.newTextParagraph()
-            .setText('<i>Los envíos aparecen aquí cuando la copia inicial no terminó (están reintentando en segundo plano) o cuando quedaron enlaces esperando que te den acceso a Drive.</i>')
+            .setText('No hay envíos copiando ni esperando acceso.')
         )
     );
     // Botón Actualizar aún vacío también, por si querés refrescar por
@@ -633,6 +618,7 @@ function buildListaEnviosEnCursoCard(opts) {
     var seccionCurso = CardService.newCardSection()
       .setHeader('📋 En curso (' + enCurso.length + ')');
 
+    var enPausa = estadoRondaSiguiente_().continuar;
     enCurso.forEach(function(s) {
       var caso = s.numeroCaso || '(sin caso)';
       var servicio = s.servicioNombre || '(sin servicio)';
@@ -641,11 +627,9 @@ function buildListaEnviosEnCursoCard(opts) {
       var pendientes = (s.urlsPendientes || []).length;
 
       var resumenHtml = '<b>Caso ' + caso + '</b> · ' + servicio + '<br>' +
-        copiados + ' archivo' + (copiados === 1 ? '' : 's') + ' copiado' + (copiados === 1 ? '' : 's') +
-        ', ' + pendientes + ' enlace' + (pendientes === 1 ? '' : 's') + ' por copiar' +
-        (relan > 0
-          ? '<br>Ronda ' + relan + ' de ' + REINTENTOS_CONFIG.MAX_RELANZAMIENTOS
-          : '<br>Esperando el primer reintento');
+        textoAvanceCopia_(copiados, pendientes) +
+        (relan > 0 ? ' · ronda ' + relan + ' de ' + REINTENTOS_CONFIG.MAX_RELANZAMIENTOS : '') +
+        (enPausa ? '<br><b>⏸️ En pausa:</b> presiona Actualizar lista.' : '');
 
       seccionCurso.addWidget(CardService.newTextParagraph().setText(resumenHtml));
       seccionCurso.addWidget(
@@ -770,13 +754,14 @@ function onListarEnviosEnCurso(e) {
  */
 function onActualizarListaEnvios(e) {
   var messageId = (e.parameters && e.parameters.messageId) || '';
+  var reanudo = reanudarReintentoSiHaceFalta_();
   return CardService.newActionResponseBuilder()
     .setNavigation(
       CardService.newNavigation()
         .updateCard(buildListaEnviosEnCursoCard({ messageId: messageId }))
     )
     .setNotification(
-      CardService.newNotification().setText('Lista actualizada.')
+      CardService.newNotification().setText(reanudo || 'Lista actualizada.')
     )
     .build();
 }
@@ -804,6 +789,132 @@ function onAbrirEstadoEnvio(e) {
         .pushCard(buildEstadoEnvioCard(envioId, { messageId: messageId }))
     )
     .build();
+}
+
+/**
+ * Qué pasa con la ronda siguiente de los envíos en curso, según lo anotado
+ * al programar el activador. Devuelve { texto, continuar }: continuar es
+ * true cuando la copia no va a seguir sola pronto y Actualizar debe
+ * programar la ronda siguiente.
+ */
+function estadoRondaSiguiente_() {
+  return textoRondaSiguiente_(
+    leerActivadorReintento_(),
+    hayTriggerReintentoPendiente(),
+    Date.now(),
+    formatearHoraIndice_
+  );
+}
+
+/**
+ * Parte pura de estadoRondaSiguiente_. act: lo anotado por
+ * anotarActivadorReintento_ (o null). hayActivador: si hay un activador
+ * de reintentos registrado. hora: convierte ms a texto HH:mm:ss.
+ */
+function textoRondaSiguiente_(act, hayActivador, ahora, hora) {
+  var estado = act ? act.estado : '';
+
+  if (estado === 'corriendo' && ahora - act.en < REINTENTOS_CONFIG.CORRIENDO_MAX_MS) {
+    return {
+      texto: 'Ronda actual desde las ' + hora(act.en) + '.' +
+        (act.siguienteEn > 0 ? ' La siguiente ya está lista.' : ''),
+      continuar: false
+    };
+  }
+  if (hayActivador && estado === 'a_la_hora') {
+    return { texto: 'Google dejó la siguiente ronda para las ' + hora(act.en) + '.', continuar: true };
+  }
+  if (hayActivador) {
+    if (estado === 'programado' && ahora - act.en > REINTENTOS_CONFIG.PROGRAMADO_MAX_MS) {
+      return { texto: 'La siguiente ronda no arrancó.', continuar: true };
+    }
+    return { texto: 'La siguiente ronda arranca en unos segundos.', continuar: false };
+  }
+  if (estado === 'corriendo') return { texto: 'La última ronda se cortó.', continuar: true };
+  if (estado === 'sin_cupo') return { texto: 'Hay demasiadas tareas programadas.', continuar: true };
+  if (estado === 'error') return { texto: 'Google no dejó programar la siguiente ronda.', continuar: true };
+  return { texto: 'No hay ronda programada.', continuar: true };
+}
+
+/** "150 copiados · 1 por copiar" */
+function textoAvanceCopia_(copiados, pendientes) {
+  return copiados + ' copiado' + (copiados === 1 ? '' : 's') + ' · ' + pendientes + ' por copiar';
+}
+
+/**
+ * ¿Conviene dejar lista ya la ronda siguiente? (solo calcula) Sí cuando
+ * hay una ronda copiando, no hay otro activador esperando y todavía no se
+ * dejó lista la siguiente.
+ */
+function debeAdelantarReintento_(act, hayActivador, ahora) {
+  return !!act && act.estado === 'corriendo' && !act.siguienteEn && !hayActivador &&
+    ahora - act.en < REINTENTOS_CONFIG.CORRIENDO_MAX_MS;
+}
+
+/**
+ * En cuántos ms programar la ronda siguiente: cuando la que corre termina
+ * su tiempo de copia. Si Google la dispara antes, espera su turno.
+ */
+function retrasoAdelantoReintento_(act, ahora) {
+  var fin = act.en + REINTENTOS_CONFIG.PRESUPUESTO_POR_TRIGGER_MS + REINTENTOS_CONFIG.MARGEN_FIN_MS;
+  return Math.max(REINTENTOS_CONFIG.DELAY_TRIGGER_MS, fin - ahora);
+}
+
+/**
+ * Se llama al presionar Actualizar. Como es un clic del usuario, Google sí
+ * acepta programar la ronda siguiente (desde el activador a veces no):
+ * - si hay una ronda copiando, deja lista la siguiente para cuando termine;
+ * - si la copia quedó detenida (la ronda siguiente quedó para dentro de una
+ *   hora, no se pudo programar o la última se cortó), la programa ya.
+ * Devuelve el texto para el aviso, o null si no hizo falta avisar.
+ */
+function reanudarReintentoSiHaceFalta_() {
+  try {
+    var sobres = listarTodosSobres();
+    if (sobres.length === 0) return null;
+
+    var act = leerActivadorReintento_();
+    var ahora = Date.now();
+    if (debeAdelantarReintento_(act, hayTriggerReintentoPendiente(), ahora)) {
+      var retraso = retrasoAdelantoReintento_(act, ahora);
+      var adelantado = crearTriggerReintento('panel', retraso);
+      if (adelantado.ok && adelantado.motivo !== 'a_la_hora') {
+        // La ronda actual sigue copiando: se deja anotado así, con la siguiente lista.
+        act.siguienteEn = ahora + retraso;
+        anotarActivadorReintento_(act);
+        console.log('[Reintento] Ronda siguiente lista desde el panel: arranca en ' + Math.round(retraso / 1000) + ' s');
+      } else {
+        // No se pudo: se deshace y la ronda que corre programará la siguiente al terminar.
+        borrarTriggersReintento_();
+        act.siguienteEn = -1;
+        anotarActivadorReintento_(act);
+        console.log('[Reintento] No se pudo dejar lista la ronda siguiente: ' + (adelantado.error || adelantado.motivo));
+      }
+      return null;
+    }
+
+    if (!estadoRondaSiguiente_().continuar) return null;
+
+    // Las 2 horas de vida de cada envío cuentan desde ahora, para que la
+    // ronda no los descarte por viejos apenas arranque.
+    var props = PropertiesService.getUserProperties();
+    ahora = Date.now();
+    sobres.forEach(function(s) {
+      s.creadoEn = ahora;
+      props.setProperty(REINTENTOS_CONFIG.PREFIJO_SOBRE + s.envioId, JSON.stringify(s));
+    });
+
+    // Reemplaza la que haya quedado para dentro de una hora.
+    borrarTriggersReintento_();
+    var creado = crearTriggerReintento('panel');
+    if (creado.ok && creado.motivo === 'a_la_hora') return 'Google no dejó seguir ahora; la copia sigue en una hora.';
+    if (creado.ok) return 'La copia sigue en unos segundos.';
+    if (creado.motivo === 'saturado') return 'La copia no pudo seguir: hay demasiadas tareas programadas.';
+    return 'La copia no pudo seguir: ' + creado.error;
+  } catch (err) {
+    console.error('[Reintento] No se pudo reanudar desde el panel: ' + err.message);
+    return 'La copia no pudo seguir: ' + err.message;
+  }
 }
 
 /**

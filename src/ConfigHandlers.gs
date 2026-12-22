@@ -118,10 +118,16 @@ function onGuardarTab(e) {
 
   guardarSheetTab(tabName);
 
-  // Pasamos por buildCardConfigApropiada para que, si la pestaña está
-  // vacía, se ofrezca crear las cabeceras automáticamente antes de
-  // avanzar al paso 3 (carpeta raíz). Si no está vacía, va directo al
-  // paso 3 como siempre.
+  // Si con la pestaña nueva ya está todo bien (la carpeta raíz guardada
+  // sigue sirviendo), no se vuelve a pedir la carpeta.
+  if (estadoConfig().paso === 'ok') {
+    return respuestaConfigCompleta_(e,
+      'Pestaña "' + tabName + '" guardada. Se mantiene la carpeta raíz: ' + nombreCarpetaRaizActual_() + '.');
+  }
+
+  // Si falta algo, buildCardConfigApropiada lleva al paso que corresponde:
+  // crear cabeceras si la pestaña está vacía, o la carpeta raíz si falta
+  // o ya no está disponible.
   return CardService.newActionResponseBuilder()
     .setNavigation(
       CardService.newNavigation().pushCard(
@@ -250,44 +256,7 @@ function onGuardarCarpetaRaiz(e) {
     guardarCarpetaRaizId(parsed.id);
     console.log('[Config] Carpeta raíz guardada: ' + parsed.id + ' (' + nombreCarpeta + ')');
 
-    var responseBuilder = CardService.newActionResponseBuilder()
-      .setNotification(
-        CardService.newNotification()
-          .setText('Carpeta raíz configurada: ' + nombreCarpeta)
-      );
-
-    // Si el wizard se abrió desde un correo (trigger contextual con
-    // config inválida), la pila del mensaje quedaría mostrando la card
-    // "abre un correo" y el trigger onGmailMessageOpen no se vuelve a
-    // disparar solo — el usuario tiene que cerrar y reabrir el correo
-    // para ver la card de validación. Lo evitamos re-corriendo el
-    // trigger nosotros y reemplazando toda la pila por su resultado.
-    if (e.gmail && e.gmail.messageId) {
-      try {
-        var cards = onGmailMessageOpen(e);
-        if (cards && cards.length) {
-          return responseBuilder
-            .setNavigation(
-              CardService.newNavigation()
-                .popToRoot()
-                .updateCard(cards[0])
-            )
-            .setStateChanged(true)
-            .build();
-        }
-      } catch (errCtx) {
-        console.error('[Config] No se pudo reconstruir la card del correo tras guardar: ' + errCtx.message);
-        // Cae al fallback de la card genérica.
-      }
-    }
-
-    return responseBuilder
-      .setNavigation(
-        CardService.newNavigation()
-          .popToRoot()
-          .updateCard(buildInicioSegunHost_(e))
-      )
-      .build();
+    return respuestaConfigCompleta_(e, 'Carpeta raíz configurada: ' + nombreCarpeta);
 
   } catch (error) {
     console.error('[Config] No se pudo abrir la carpeta ' + parsed.id + ': ' + error.message);
@@ -297,6 +266,58 @@ function onGuardarCarpetaRaiz(e) {
           .setText(mensajeErrorUsuario(error, 'carpeta'))
       )
       .build();
+  }
+}
+
+/**
+ * Respuesta al terminar la configuración: avisa con `texto` y vuelve al
+ * inicio. Si el asistente se abrió desde un correo (trigger contextual con
+ * config inválida), la pila del mensaje quedaría mostrando la card "abre
+ * un correo" y onGmailMessageOpen no se vuelve a disparar solo; por eso se
+ * corre aquí y su resultado reemplaza toda la pila.
+ */
+function respuestaConfigCompleta_(e, texto) {
+  var responseBuilder = CardService.newActionResponseBuilder()
+    .setNotification(CardService.newNotification().setText(texto));
+
+  if (e && e.gmail && e.gmail.messageId) {
+    try {
+      var cards = onGmailMessageOpen(e);
+      if (cards && cards.length) {
+        return responseBuilder
+          .setNavigation(
+            CardService.newNavigation()
+              .popToRoot()
+              .updateCard(cards[0])
+          )
+          .setStateChanged(true)
+          .build();
+      }
+    } catch (errCtx) {
+      console.error('[Config] No se pudo reconstruir la card del correo tras guardar: ' + errCtx.message);
+      // Cae al fallback de la card genérica.
+    }
+  }
+
+  return responseBuilder
+    .setNavigation(
+      CardService.newNavigation()
+        .popToRoot()
+        .updateCard(buildInicioSegunHost_(e))
+    )
+    .build();
+}
+
+/**
+ * Nombre de la carpeta raíz guardada, o '' si no hay o ya no se puede abrir.
+ */
+function nombreCarpetaRaizActual_() {
+  var id = obtenerCarpetaRaizId();
+  if (!id) return '';
+  try {
+    return DriveApp.getFolderById(id).getName();
+  } catch (err) {
+    return '';
   }
 }
 

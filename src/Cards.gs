@@ -848,8 +848,17 @@ function buildSeleccionCarpetaRaizCard(mensajeError) {
     );
   }
 
+  var seccion = CardService.newCardSection();
+  var actual = nombreCarpetaRaizActual_();
+  if (actual) {
+    seccion.addWidget(
+      CardService.newTextParagraph()
+        .setText('Carpeta actual: <b>' + escaparHtml(actual) + '</b>. Si no quieres cambiarla, vuelve atrás.')
+    );
+  }
+
   card.addSection(
-    CardService.newCardSection()
+    seccion
       .addWidget(
         CardService.newTextParagraph()
           .setText('Elige la carpeta de Drive donde se van a copiar los archivos de documentación de cada envío. Dentro se creará una estructura <b>Servicio/Caso</b> automáticamente.\n\nPega la URL de la carpeta (algo como <i>https://drive.google.com/drive/folders/...</i>).')

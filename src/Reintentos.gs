@@ -34,6 +34,15 @@ var REINTENTOS_CONFIG = {
   DELAY_TRIGGER_MS: 1000,             // mínimo que Apps Script acepta
   MAX_TRIGGERS_ACTIVOS: 15,           // tope conservador antes del límite duro de 20 de Google (por script por usuario)
 
+  // Qué pasó al programar la ronda siguiente, para mostrarlo en la tarjeta.
+  CLAVE_ACTIVADOR: 'REINTENTO_ACTIVADOR',
+  ESPERA_HORA_MS: 61 * 60 * 1000,     // si Google pide 1 hora entre activadores
+  CORRIENDO_MAX_MS: 7 * 60 * 1000,    // una ronda que lleva más que esto se cortó
+  PROGRAMADO_MAX_MS: 2 * 60 * 1000,   // un activador que no arranca en esto se quedó pegado
+  MARGEN_FIN_MS: 20000,               // lo que tarda una ronda en cerrar después de copiar
+  ESPERA_TURNO_MS: 2 * 60 * 1000,     // cuánto espera una ronda a que termine la anterior
+  PAUSA_TURNO_MS: 5000,
+
   // ── Sobres TERMINADO_ ────────────────────────────────────────────
   // Cuando un envío termina con URLs que fallaron por 'permiso', el
   // sobre se guarda bajo esta clave para que el usuario pueda:
@@ -78,7 +87,7 @@ function programarReintentoCopia(sobre) {
     JSON.stringify(sobre)
   );
 
-  var creado = crearTriggerReintento();
+  var creado = crearTriggerReintento('envío');
   if (creado.ok && creado.motivo === 'ya_hay_uno') {
     console.log('[Reintento] Sobre ' + sobre.envioId + ' guardado — usa trigger de reintento ya pendiente (skip redundante)');
     return true;
@@ -105,8 +114,21 @@ function programarReintentoCopia(sobre) {
  * de todos los sobres, así que un solo trigger alcanza para procesar
  * cualquier cantidad de sobres pendientes. Crear varios era la causa
  * raíz del bug de "too many time-based triggers".
+ *
+ * desde: 'envío', 'activador' o 'panel'. retrasoMs: en cuánto arranca
+ * (por defecto, en un segundo). Lo que pase queda anotado con
+ * anotarActivadorReintento_ para que la tarjeta de estado lo muestre. Si
+ * Google pide una hora entre activadores, se programa para dentro de una
+ * hora (motivo 'a_la_hora').
  */
-function crearTriggerReintento() {
+function crearTriggerReintento(desde, retrasoMs) {
+  // Con un clic del usuario (un envío nuevo, Reintentar copia o Actualizar), la
+  // ronda que Google dejó para dentro de una hora se reemplaza por una ya.
+  var previo = leerActivadorReintento_();
+  if (desde !== 'activador' && previo && previo.estado === 'a_la_hora') {
+    borrarTriggersReintento_();
+  }
+
   // Skip redundante: si ya hay un reintento programado, este sobre lo
   // agarra en el próximo barrido. Ahorra cuota de triggers.
   if (hayTriggerReintentoPendiente()) {
@@ -117,16 +139,97 @@ function crearTriggerReintento() {
   // triggers time-based del proyecto, no solo los de reintento).
   var triggersActivos = contarTriggersActivos();
   if (triggersActivos >= REINTENTOS_CONFIG.MAX_TRIGGERS_ACTIVOS) {
+    anotarActivadorReintento_({
+      estado: 'sin_cupo',
+      desde: desde,
+      en: Date.now(),
+      detalle: 'ya hay ' + triggersActivos + ' activadores de tiempo en uso'
+    });
     return { ok: false, motivo: 'saturado', triggersActivos: triggersActivos };
   }
   try {
     ScriptApp.newTrigger('reintentarCopiaPendiente')
       .timeBased()
-      .after(REINTENTOS_CONFIG.DELAY_TRIGGER_MS)
+      .after(retrasoMs || REINTENTOS_CONFIG.DELAY_TRIGGER_MS)
       .create();
+    anotarActivadorReintento_({ estado: 'programado', desde: desde, en: Date.now() + (retrasoMs || 0) });
     return { ok: true };
   } catch (err) {
-    return { ok: false, motivo: 'error', error: err.message };
+    var detalle = String(err.message || err).substring(0, 200);
+    console.warn('[Reintento] Google rechazó programar la ronda siguiente (' + desde + '): ' + detalle);
+    if (/hour/i.test(detalle)) {
+      try {
+        ScriptApp.newTrigger('reintentarCopiaPendiente')
+          .timeBased()
+          .after(REINTENTOS_CONFIG.ESPERA_HORA_MS)
+          .create();
+        anotarActivadorReintento_({
+          estado: 'a_la_hora',
+          desde: desde,
+          en: Date.now() + REINTENTOS_CONFIG.ESPERA_HORA_MS,
+          detalle: detalle
+        });
+        return { ok: true, motivo: 'a_la_hora' };
+      } catch (err2) {
+        detalle = String(err2.message || err2).substring(0, 200);
+      }
+    }
+    anotarActivadorReintento_({ estado: 'error', desde: desde, en: Date.now(), detalle: detalle });
+    return { ok: false, motivo: 'error', error: detalle };
+  }
+}
+
+/**
+ * Guarda qué pasó con el activador de reintentos: { estado, desde, en,
+ * detalle }. estado: 'corriendo', 'programado', 'a_la_hora', 'sin_cupo' o
+ * 'error'. Es uno solo para todos los envíos, porque un mismo activador
+ * barre todos los sobres.
+ */
+function anotarActivadorReintento_(activador) {
+  try {
+    PropertiesService.getUserProperties().setProperty(
+      REINTENTOS_CONFIG.CLAVE_ACTIVADOR, JSON.stringify(activador));
+  } catch (err) {
+    console.log('[Reintento] No se pudo anotar el activador: ' + err.message);
+  }
+}
+
+/**
+ * Si la ronda anterior todavía corre (la siguiente se dejó lista desde el
+ * panel y Google la disparó antes), espera a que termine. Devuelve los ms
+ * esperados.
+ */
+function esperarTurnoReintento_() {
+  var inicio = Date.now();
+  while (Date.now() - inicio < REINTENTOS_CONFIG.ESPERA_TURNO_MS) {
+    var act = leerActivadorReintento_();
+    if (!act || act.estado !== 'corriendo' ||
+        Date.now() - act.en >= REINTENTOS_CONFIG.CORRIENDO_MAX_MS) break;
+    Utilities.sleep(REINTENTOS_CONFIG.PAUSA_TURNO_MS);
+  }
+  var esperado = Date.now() - inicio;
+  if (esperado >= REINTENTOS_CONFIG.PAUSA_TURNO_MS) {
+    console.log('[Reintento] Esperó ' + Math.round(esperado / 1000) + ' s a que terminara la ronda anterior');
+  }
+  return esperado;
+}
+
+function borrarTriggersReintento_() {
+  try {
+    ScriptApp.getProjectTriggers().forEach(function(t) {
+      if (t.getHandlerFunction() === 'reintentarCopiaPendiente') ScriptApp.deleteTrigger(t);
+    });
+  } catch (err) {
+    console.log('[Reintento] No se pudieron borrar los activadores: ' + err.message);
+  }
+}
+
+function leerActivadorReintento_() {
+  try {
+    var json = PropertiesService.getUserProperties().getProperty(REINTENTOS_CONFIG.CLAVE_ACTIVADOR);
+    return json ? JSON.parse(json) : null;
+  } catch (err) {
+    return null;
   }
 }
 
@@ -182,6 +285,9 @@ function hayTriggerReintentoPendiente() {
  */
 function reintentarCopiaPendiente(e) {
   console.log('[Reintento] Trigger disparado');
+  var esperado = esperarTurnoReintento_();
+  var presupuesto = REINTENTOS_CONFIG.PRESUPUESTO_POR_TRIGGER_MS - esperado;
+  anotarActivadorReintento_({ estado: 'corriendo', desde: 'activador', en: Date.now() });
 
   limpiarTerminadosExpirados_();
 
@@ -207,7 +313,7 @@ function reintentarCopiaPendiente(e) {
     }
 
     try {
-      var resultado = procesarSobre(sobre);
+      var resultado = procesarSobre(sobre, presupuesto);
       // Si el sobre se re-programó (aún quedan pendientes y no llegamos al
       // tope), procesarSobre ya guardó la versión actualizada y creó otro
       // trigger — NO borrar el sobre. Solo borrar cuando el envío quedó
@@ -255,14 +361,18 @@ function reprogramarSiHaySobres_() {
     }
 
     if (haySobres) {
-      var creado = crearTriggerReintento();
-      if (creado.ok && creado.motivo !== 'ya_hay_uno') {
+      var creado = crearTriggerReintento('activador');
+      if (creado.ok && creado.motivo === 'ya_hay_uno') {
+        // La dejó lista un clic en el panel mientras esta ronda corría.
+        anotarActivadorReintento_({ estado: 'programado', desde: 'panel', en: Date.now() });
+      } else if (creado.ok) {
         console.log('[Reintento] Trigger de barrido siguiente programado');
       } else if (!creado.ok) {
         console.error('[Reintento] No se pudo programar barrido siguiente: ' + (creado.error || creado.motivo));
       }
     } else {
       limpiarTriggersHuerfanos_();
+      props.deleteProperty(REINTENTOS_CONFIG.CLAVE_ACTIVADOR);
     }
   } catch (err) {
     console.log('[Reintento] reprogramarSiHaySobres_ falló: ' + err.message);
@@ -316,7 +426,7 @@ function limpiarTriggersHuerfanos_() {
  * Retorna { reprogramado: bool }. Cuando reprogramado=true, el caller NO
  * debe borrar el sobre (procesarSobre ya guardó la versión actualizada).
  */
-function procesarSobre(sobre) {
+function procesarSobre(sobre, presupuestoMs) {
   var ahora = new Date().getTime();
   if (sobre.creadoEn && (ahora - sobre.creadoEn) > REINTENTOS_CONFIG.EDAD_MAX_MS) {
     console.log('[Reintento] Sobre ' + sobre.envioId + ' expirado (>' +
@@ -353,7 +463,7 @@ function procesarSobre(sobre) {
     res = copiarUrlsADestino(
       urlsAIntentar,
       carpetaDestino,
-      REINTENTOS_CONFIG.PRESUPUESTO_POR_TRIGGER_MS,
+      presupuestoMs || REINTENTOS_CONFIG.PRESUPUESTO_POR_TRIGGER_MS,
       { saltarSiExiste: true, cacheCarpetas: cacheCarpetas }
     );
   } catch (errIntento) {

@@ -496,6 +496,54 @@ Eso le da permiso para abrir el proyecto y ejecutar la implementación de prueba
 
 El add-on queda disponible en el panel lateral de Gmail y Sheets para esa cuenta. Los cambios en el código quedan visibles la próxima vez que el tester recarga Gmail o reabre el add-on, sin necesidad de reinstalar.
 
+## Subir cambios a mano (sin Git)
+
+Sirve para probar cambios en el proyecto de Apps Script antes de hacer commit. Se corre desde la carpeta del repo.
+
+**1. Revisa con qué cuenta estás logueado:**
+
+```powershell
+npx clasp show-authorized-user
+```
+
+Si no es la cuenta correcta, cambia de sesión con `npx clasp logout` y luego `npx clasp login`.
+
+**2. Revisa a qué proyecto vas a subir.** Abre el editor del proyecto que está en `.clasp.json`:
+
+```powershell
+npx clasp open-script
+```
+
+**3. Regenera el manifiesto conservando el logo.** `src/appsscript.json` no está en git y se genera desde `src/appsscript.template.json`, que trae el logo por defecto. Por eso primero se guarda una copia del manifiesto actual y se le pasa a `generar-manifest.js`, que toma de ahí el logo:
+
+```powershell
+Copy-Item src\appsscript.json $env:TEMP\manifest-actual.json; node scripts/generar-manifest.js $env:TEMP\manifest-actual.json
+```
+
+En bash (Codespaces):
+
+```bash
+cp src/appsscript.json /tmp/manifest-actual.json && node scripts/generar-manifest.js /tmp/manifest-actual.json
+```
+
+Si corres `node scripts/generar-manifest.js` sin la copia, el manifiesto queda con el logo por defecto de Gmail. Si haces `clasp push` sin regenerar, el logo se conserva, pero no se suben los cambios que tenga la plantilla (scopes, activadores).
+
+**4. Revisa qué se va a subir.** Deben aparecer los `.gs` de `src/` y `src/appsscript.json`. `src/appsscript.template.json` sale como "Untracked" y es correcto: no se sube.
+
+```powershell
+npx clasp status
+```
+
+**5. Sube:**
+
+```powershell
+npx clasp push --force
+```
+
+No hace falta reinstalar el add-on: la implementación de prueba usa el último código subido. Recarga Gmail o el Sheet para verlo.
+
+**Ojo:** si tu `.clasp.json` apunta al mismo proyecto que el secret `CLASP_JSON` del workflow, el próximo `git push` a `main` o `desarrollo` vuelve a subir lo que esté en git y reemplaza lo que subiste a mano.
+
 ## Deploy automático desde tu fork (opcional, para desarrolladores)
 
 Esta sección es para quien va a **modificar el código** y quiere que cada `git push` a `main` actualice el add-on solo en Apps Script, sin correr `npm run push` a mano. Si solo vas a usar el add-on, ignorá esta sección.
